@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -33,15 +34,18 @@ const _danger = Color(0xFFFF6B6B);
 
 Color _a(Color c, double opacity) => c.withAlpha((opacity * 255).round());
 
+String _fmt(double v) =>
+    v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
 // Коэффициенты перевода (мм на м³) для двух резервуаров
 const double mmPerM3Small = 1603 / 2608.214; // E-323....E-334
 const double mmPerM3Large = 10487 / 6663; // E-322
 
-// Одна бочка = 44 мм уровня в E-323…E-334.
-// Объём бочки (м³) одинаков для обоих резервуаров, поэтому
-// в E-322 одной бочке соответствует 44 * (mmPerM3Large / mmPerM3Small) ≈ 112,7 мм.
-const double barrelLevelSmallMm = 44;
-const double barrelVolumeM3 = barrelLevelSmallMm / mmPerM3Small;
+// Один вагон-цистерна = 44 мм уровня в E-323…E-334.
+// Объём вагона одинаков для обоих резервуаров, поэтому в E-322
+// ему соответствует 44 * (mmPerM3Large / mmPerM3Small) ≈ 112,7 мм.
+const double carLevelSmallMm = 44;
+const double carLevelLargeMm = carLevelSmallMm * mmPerM3Large / mmPerM3Small;
 
 // ---------------------------------------------------------------------------
 // Режимы расчёта
@@ -52,11 +56,9 @@ enum CalcMode { fill, drain }
 extension on CalcMode {
   bool get isFill => this == CalcMode.fill;
 
-  // Основной акцент режима
   Color get c1 => isFill ? _amber : _blue;
   Color get c2 => isFill ? _orange : _indigo;
 
-  // Акцент для второго резервуара
   Color get tank2c1 => isFill ? _teal : _purple;
   Color get tank2c2 => isFill ? _tealDark : _violet;
 
@@ -66,7 +68,6 @@ extension on CalcMode {
   String get subtitle =>
       isFill ? 'Расчёт времени заполнения' : 'Расчёт времени откачки';
   String get rateLabel => isFill ? 'Скорость поступления' : 'Скорость откачки';
-  IconData get rateIcon => isFill ? Icons.speed_rounded : Icons.speed_rounded;
 }
 
 // ---------------------------------------------------------------------------
@@ -100,13 +101,17 @@ class TankResult {
   final String time;
   final String dayLabel;
   final String duration;
-  final int barrels; // целое число бочек, округление вниз
+  final int cars; // вагонов-цистерн, округление вниз
+  final String? note; // пояснение под результатом
+  final String? blocked; // причина, почему расчёт невозможен
 
   const TankResult({
-    required this.time,
-    required this.dayLabel,
-    required this.duration,
-    required this.barrels,
+    this.time = '',
+    this.dayLabel = '',
+    this.duration = '',
+    this.cars = 0,
+    this.note,
+    this.blocked,
   });
 }
 
@@ -133,10 +138,21 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
   )..repeat();
 
   CalcMode _mode = CalcMode.fill;
+  bool _targetAuto = true; // целевой уровень подставлен автоматически
   TankResult? _small;
   TankResult? _large;
   String _error = '';
   bool _isCalculating = false;
+
+  // Настройки: минимальный уровень откачки, мм
+  double _minSmall = 0; // E-323…E-334
+  double _minLarge = 0; // E-322
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSettings();
+  }
 
   @override
   void dispose() {
@@ -147,13 +163,77 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
     super.dispose();
   }
 
+  // -------------------------------------------------------------------------
+  // Настройки
+  // -------------------------------------------------------------------------
+
+  Future<void> _loadSettings() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      setState(() {
+        _minSmall = prefs.getDouble('min_small') ?? 0;
+        _minLarge = prefs.getDouble('min_large') ?? 0;
+        _applyDefaultTarget();
+      });
+    } catch (_) {
+      // настройки недоступны — работаем со значениями по умолчанию
+    }
+  }
+
+  Future<void> _openSettings() async {
+    HapticFeedback.selectionClick();
+    final res = await showModalBottomSheet<List<double>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _SettingsSheet(minSmall: _minSmall, minLarge: _minLarge),
+    );
+    if (res == null || !mounted) return;
+
+    setState(() {
+      _minSmall = res[0];
+      _minLarge = res[1];
+      _applyDefaultTarget();
+      // результаты зависят от настроек — сбрасываем
+      _small = null;
+      _large = null;
+      _error = '';
+    });
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble('min_small', res[0]);
+      await prefs.setDouble('min_large', res[1]);
+    } catch (_) {}
+  }
+
+  // -------------------------------------------------------------------------
+  // Расчёт
+  // -------------------------------------------------------------------------
+
   double? _parse(String s) => double.tryParse(s.trim().replaceAll(',', '.'));
+
+  /// Целевой уровень по умолчанию для откачки: меньший из минимумов,
+  /// тогда каждый резервуар откачивается до своего минимума.
+  double get _defaultMin => math.min(_minSmall, _minLarge);
+
+  /// Подставляет/очищает целевой уровень, если пользователь не вводил его сам.
+  void _applyDefaultTarget() {
+    if (!_targetAuto) return;
+    if (_mode.isFill) {
+      _targetCtrl.text = '';
+    } else {
+      final d = _defaultMin;
+      _targetCtrl.text = d > 0 ? _fmt(d) : '';
+    }
+  }
 
   /// Доля заполнения для визуализации.
   /// Заполнение: текущий / целевой. Откачка: целевой / текущий (что останется).
   double get _fill {
     final cur = _parse(_currentCtrl.text);
-    final tgt = _parse(_targetCtrl.text);
+    final tgt = _parse(_targetCtrl.text) ?? (_mode.isFill ? null : _defaultMin);
     if (cur == null || tgt == null || cur < 0 || tgt < 0) return 0;
     if (_mode.isFill) {
       if (tgt <= 0) return 0;
@@ -180,21 +260,54 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
     return '${_two(done.day)}.${_two(done.month)}';
   }
 
-  TankResult _calc(
-    double levelDiff,
-    double mmPerM3,
-    double rate,
-    DateTime now,
-  ) {
-    final volume = levelDiff / mmPerM3;
+  TankResult _calcTank({
+    required CalcMode mode,
+    required double cur,
+    required double tgt,
+    required double rate,
+    required double mmPerM3,
+    required double carLevelMm,
+    required double minMm,
+    required DateTime now,
+  }) {
+    double diff;
+    double carsDiff;
+    String note;
+
+    if (mode.isFill) {
+      diff = tgt - cur;
+      // Заполнение: вагоны считаются от минимального уровня до целевого
+      carsDiff = math.max(0.0, tgt - minMm);
+      note = 'Вагоны считаются от ${_fmt(minMm)} до ${_fmt(tgt)} мм';
+    } else {
+      // Откачивать ниже минимального уровня нельзя: остаток не считается
+      final eff = math.max(tgt, minMm);
+      if (cur <= eff) {
+        return TankResult(
+          blocked:
+              'Текущий уровень не выше минимального (${_fmt(minMm)} мм) — откачивать нечего',
+        );
+      }
+      diff = cur - eff;
+      // Откачка: сколько вагонов можно налить от текущего уровня до целевого
+      // (по умолчанию целевой = минимальный, ниже минимума не откачиваем)
+      carsDiff = diff;
+      note = tgt < minMm
+          ? 'Цель ниже минимума — откачка до ${_fmt(minMm)} мм'
+          : 'Откачка от ${_fmt(cur)} до ${_fmt(eff)} мм';
+    }
+
+    final volume = diff / mmPerM3;
     final hours = volume / rate;
     final done = now.add(Duration(milliseconds: (hours * 3600000).round()));
+
     return TankResult(
       time: '${_two(done.hour)}:${_two(done.minute)}',
       dayLabel: _dayLabel(now, done),
       duration: _formatDuration(hours),
-      // небольшая добавка защищает от ошибок double (например 1.9999999 вместо 2)
-      barrels: (volume / barrelVolumeM3 + 1e-9).floor(),
+      // небольшая добавка защищает от ошибок double (1.9999999 вместо 2)
+      cars: (carsDiff / carLevelMm + 1e-9).floor(),
+      note: note,
     );
   }
 
@@ -203,6 +316,7 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
     HapticFeedback.selectionClick();
     setState(() {
       _mode = mode;
+      _applyDefaultTarget();
       _small = null;
       _large = null;
       _error = '';
@@ -214,7 +328,8 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
     setState(() {
       _currentCtrl.clear();
       _inflowCtrl.clear();
-      _targetCtrl.clear();
+      _targetAuto = true;
+      _applyDefaultTarget();
       _small = null;
       _large = null;
       _error = '';
@@ -236,14 +351,18 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
     if (!mounted) return;
 
     try {
+      final targetEmpty = _targetCtrl.text.trim().isEmpty;
       if (_currentCtrl.text.trim().isEmpty ||
           _inflowCtrl.text.trim().isEmpty ||
-          _targetCtrl.text.trim().isEmpty) {
+          (mode.isFill && targetEmpty)) {
         throw 'Заполните все поля';
       }
       final cur = _parse(_currentCtrl.text);
       final rate = _parse(_inflowCtrl.text);
-      final tgt = _parse(_targetCtrl.text);
+      // В откачке пустой целевой уровень = минимальный
+      final tgt = (!mode.isFill && targetEmpty)
+          ? _defaultMin
+          : _parse(_targetCtrl.text);
       if (cur == null || rate == null || tgt == null) {
         throw 'Введите корректные числа';
       }
@@ -258,10 +377,27 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
       }
 
       final now = DateTime.now();
-      final diff = (tgt - cur).abs();
       setState(() {
-        _small = _calc(diff, mmPerM3Small, rate, now);
-        _large = _calc(diff, mmPerM3Large, rate, now);
+        _small = _calcTank(
+          mode: mode,
+          cur: cur,
+          tgt: tgt,
+          rate: rate,
+          mmPerM3: mmPerM3Small,
+          carLevelMm: carLevelSmallMm,
+          minMm: _minSmall,
+          now: now,
+        );
+        _large = _calcTank(
+          mode: mode,
+          cur: cur,
+          tgt: tgt,
+          rate: rate,
+          mmPerM3: mmPerM3Large,
+          carLevelMm: carLevelLargeMm,
+          minMm: _minLarge,
+          now: now,
+        );
       });
       HapticFeedback.mediumImpact();
     } catch (e) {
@@ -322,7 +458,10 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
   Widget _buildHeader() {
     final pct = (_fill * 100).round();
     final badge = _mode.isFill ? '$pct% от цели' : 'Останется $pct%';
+    final hasMin = _minSmall > 0 || _minLarge > 0;
+
     return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
           width: 84,
@@ -346,52 +485,98 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
         ),
         const SizedBox(width: 18),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Уровень',
-                style: TextStyle(
-                  fontSize: 32,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
-                  color: Colors.white,
-                ),
-              ),
-              const SizedBox(height: 4),
-              AnimatedSwitcher(
-                duration: const Duration(milliseconds: 250),
-                child: Text(
-                  _mode.subtitle,
-                  key: ValueKey(_mode),
-                  style: TextStyle(fontSize: 14, color: _a(Colors.white, 0.6)),
-                ),
-              ),
-              const SizedBox(height: 10),
-              AnimatedOpacity(
-                duration: const Duration(milliseconds: 300),
-                opacity: _fill > 0 ? 1 : 0,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Уровень',
+                  style: TextStyle(
+                    fontSize: 32,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.5,
+                    color: Colors.white,
                   ),
-                  decoration: BoxDecoration(
-                    color: _a(_mode.c1, 0.15),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
+                ),
+                const SizedBox(height: 4),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 250),
                   child: Text(
-                    badge,
+                    _mode.subtitle,
+                    key: ValueKey(_mode),
                     style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: _mode.c1,
+                      fontSize: 14,
+                      color: _a(Colors.white, 0.6),
                     ),
                   ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 10),
+                AnimatedOpacity(
+                  duration: const Duration(milliseconds: 300),
+                  opacity: _fill > 0 ? 1 : 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _a(_mode.c1, 0.15),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      badge,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: _mode.c1,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
+        ),
+        // Кнопка настроек
+        Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Material(
+              color: _a(Colors.white, 0.06),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(color: _a(Colors.white, 0.08)),
+              ),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(14),
+                onTap: _openSettings,
+                child: SizedBox(
+                  width: 46,
+                  height: 46,
+                  child: Icon(
+                    Icons.tune_rounded,
+                    color: _a(Colors.white, 0.8),
+                    size: 22,
+                  ),
+                ),
+              ),
+            ),
+            if (hasMin)
+              Positioned(
+                right: 6,
+                top: 6,
+                child: Container(
+                  width: 9,
+                  height: 9,
+                  decoration: BoxDecoration(
+                    color: _blue,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: _bg1, width: 1.5),
+                  ),
+                ),
+              ),
+          ],
         ),
       ],
     );
@@ -448,18 +633,23 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
             controller: _inflowCtrl,
             label: _mode.rateLabel,
             unit: 'м³/ч',
-            icon: _mode.rateIcon,
+            icon: Icons.speed_rounded,
             accent: _mode.c1,
             onChanged: (_) => setState(() {}),
           ),
           const SizedBox(height: 12),
           _InputField(
             controller: _targetCtrl,
-            label: 'Целевой уровень',
+            label: _mode.isFill
+                ? 'Целевой уровень'
+                : 'Целевой (по умолч. минимум)',
             unit: 'мм',
             icon: Icons.flag_rounded,
             accent: _mode.c1,
-            onChanged: (_) => setState(() {}),
+            onChanged: (v) {
+              _targetAuto = v.trim().isEmpty;
+              setState(() {});
+            },
           ),
           const SizedBox(height: 20),
           _GradientButton(
@@ -516,7 +706,7 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
       child: Column(
         children: [
           _FadeIn(
-            key: ValueKey('s-${_mode.name}-${_small!.time}'),
+            key: ValueKey('s-${_mode.name}-${_small!.time}-${_small!.cars}'),
             duration: const Duration(milliseconds: 450),
             child: _ResultCard(
               title: 'E-323 … E-334',
@@ -528,7 +718,7 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
           ),
           const SizedBox(height: 12),
           _FadeIn(
-            key: ValueKey('l-${_mode.name}-${_large!.time}'),
+            key: ValueKey('l-${_mode.name}-${_large!.time}-${_large!.cars}'),
             duration: const Duration(milliseconds: 700),
             child: _ResultCard(
               title: 'E-322',
@@ -539,6 +729,193 @@ class _FuelTankTimeCalculatorState extends State<FuelTankTimeCalculator>
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Окно настроек
+// ---------------------------------------------------------------------------
+
+class _SettingsSheet extends StatefulWidget {
+  final double minSmall;
+  final double minLarge;
+
+  const _SettingsSheet({required this.minSmall, required this.minLarge});
+
+  @override
+  State<_SettingsSheet> createState() => _SettingsSheetState();
+}
+
+class _SettingsSheetState extends State<_SettingsSheet> {
+  late final TextEditingController _smallCtrl = TextEditingController(
+    text: widget.minSmall > 0 ? _fmt(widget.minSmall) : '',
+  );
+  late final TextEditingController _largeCtrl = TextEditingController(
+    text: widget.minLarge > 0 ? _fmt(widget.minLarge) : '',
+  );
+  String _error = '';
+
+  @override
+  void dispose() {
+    _smallCtrl.dispose();
+    _largeCtrl.dispose();
+    super.dispose();
+  }
+
+  // Пустое поле = 0. Возвращает null, если введено не число.
+  double? _parseOrZero(String s) {
+    final t = s.trim().replaceAll(',', '.');
+    if (t.isEmpty) return 0;
+    return double.tryParse(t);
+  }
+
+  void _save() {
+    final a = _parseOrZero(_smallCtrl.text);
+    final b = _parseOrZero(_largeCtrl.text);
+    if (a == null || b == null) {
+      setState(() => _error = 'Введите корректные числа');
+      return;
+    }
+    if (a < 0 || b < 0) {
+      setState(() => _error = 'Уровень не может быть отрицательным');
+      return;
+    }
+    HapticFeedback.mediumImpact();
+    Navigator.of(context).pop(<double>[a, b]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.of(context).viewInsets.bottom,
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF1B2A4A), _bg1],
+          ),
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+          border: Border(top: BorderSide(color: _a(Colors.white, 0.12))),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: _a(Colors.white, 0.25),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  children: [
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          colors: [_blue, _indigo],
+                        ),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(
+                        Icons.tune_rounded,
+                        color: _ink,
+                        size: 22,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    const Text(
+                      'Настройки',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Минимальный уровень откачки — ниже него резервуар не откачивается. '
+                  'При откачке целевой уровень по умолчанию равен минимальному. '
+                  'При заполнении вагоны считаются от этого уровня до целевого. '
+                  'Пустое поле = 0.',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.4,
+                    color: _a(Colors.white, 0.6),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                _InputField(
+                  controller: _smallCtrl,
+                  label: 'Мин. уровень E-323 … E-334',
+                  unit: 'мм',
+                  icon: Icons.vertical_align_bottom_rounded,
+                  accent: _blue,
+                  onChanged: (_) {
+                    if (_error.isNotEmpty) setState(() => _error = '');
+                  },
+                ),
+                const SizedBox(height: 12),
+                _InputField(
+                  controller: _largeCtrl,
+                  label: 'Мин. уровень E-322',
+                  unit: 'мм',
+                  icon: Icons.vertical_align_bottom_rounded,
+                  accent: _purple,
+                  onChanged: (_) {
+                    if (_error.isNotEmpty) setState(() => _error = '');
+                  },
+                ),
+                if (_error.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.error_outline_rounded,
+                        size: 18,
+                        color: _danger,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        _error,
+                        style: const TextStyle(
+                          color: Color(0xFFFFB4B4),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 20),
+                _GradientButton(
+                  loading: false,
+                  c1: _blue,
+                  c2: _indigo,
+                  label: 'Сохранить',
+                  icon: Icons.check_rounded,
+                  onTap: _save,
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -701,6 +1078,8 @@ class _GradientButton extends StatelessWidget {
   final bool loading;
   final Color c1;
   final Color c2;
+  final String label;
+  final IconData icon;
   final VoidCallback? onTap;
 
   const _GradientButton({
@@ -708,6 +1087,8 @@ class _GradientButton extends StatelessWidget {
     required this.c1,
     required this.c2,
     required this.onTap,
+    this.label = 'Рассчитать',
+    this.icon = Icons.bolt_rounded,
   });
 
   @override
@@ -748,15 +1129,15 @@ class _GradientButton extends StatelessWidget {
                             color: _ink,
                           ),
                         )
-                      : const Row(
-                          key: ValueKey('label'),
+                      : Row(
+                          key: const ValueKey('label'),
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.bolt_rounded, color: _ink, size: 22),
-                            SizedBox(width: 8),
+                            Icon(icon, color: _ink, size: 22),
+                            const SizedBox(width: 8),
                             Text(
-                              'Рассчитать',
-                              style: TextStyle(
+                              label,
+                              style: const TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.w800,
                                 letterSpacing: 0.3,
@@ -796,6 +1177,8 @@ class _ResultCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final blocked = result.blocked != null;
+
     return Container(
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
@@ -830,74 +1213,103 @@ class _ResultCard extends StatelessWidget {
                 ),
               ),
               const Spacer(),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
+              if (!blocked)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _a(c1, 0.18),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    result.dayLabel,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: c1,
+                    ),
+                  ),
                 ),
-                decoration: BoxDecoration(
-                  color: _a(c1, 0.18),
-                  borderRadius: BorderRadius.circular(20),
+            ],
+          ),
+          const SizedBox(height: 14),
+          if (blocked)
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: _a(Colors.black, 0.2),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.block_rounded, size: 20, color: c1),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      result.blocked!,
+                      style: TextStyle(
+                        fontSize: 14,
+                        height: 1.35,
+                        color: _a(Colors.white, 0.85),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else ...[
+            Text(
+              'ВРЕМЯ ДОСТИЖЕНИЯ',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.3,
+                color: _a(Colors.white, 0.5),
+              ),
+            ),
+            const SizedBox(height: 2),
+            ShaderMask(
+              shaderCallback: (rect) =>
+                  LinearGradient(colors: [c1, c2]).createShader(rect),
+              child: Text(
+                result.time,
+                style: const TextStyle(
+                  fontSize: 52,
+                  height: 1.1,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -1,
+                  color: Colors.white,
+                  fontFeatures: [FontFeature.tabularFigures()],
                 ),
-                child: Text(
-                  result.dayLabel,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: _Stat(
+                    icon: Icons.timer_outlined,
+                    label: 'Через',
+                    value: result.duration,
                     color: c1,
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Text(
-            'ВРЕМЯ ДОСТИЖЕНИЯ',
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 1.3,
-              color: _a(Colors.white, 0.5),
-            ),
-          ),
-          const SizedBox(height: 2),
-          ShaderMask(
-            shaderCallback: (rect) =>
-                LinearGradient(colors: [c1, c2]).createShader(rect),
-            child: Text(
-              result.time,
-              style: const TextStyle(
-                fontSize: 52,
-                height: 1.1,
-                fontWeight: FontWeight.w800,
-                letterSpacing: -1,
-                color: Colors.white,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: _Stat(
-                  icon: Icons.timer_outlined,
-                  label: 'Через',
-                  value: result.duration,
-                  color: c1,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _Stat(
+                    icon: Icons.train_outlined,
+                    label: mode.isFill ? 'Вагоно-цистерн' : 'Можно налить',
+                    value: mode.isFill
+                        ? '${result.cars} шт'
+                        : '${result.cars} шт.',
+                    color: c1,
+                  ),
                 ),
-              ),
-              // const SizedBox(width: 12),
-              // Expanded(
-              //   child: _Stat(
-              //     icon: Icons.oil_barrel_outlined,
-              //     label: mode.isFill ? 'Вагонов' : 'Вагонов',
-              //     value: '${result.barrels} шт',
-              //     color: c1,
-              //   ),
-              // ),
-            ],
-          ),
+              ],
+            ),
+          ],
         ],
       ),
     );
@@ -933,17 +1345,17 @@ class _Stat extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: _a(Colors.white, 0.5),
-                    ),
-                  ),
-                ),
+                // FittedBox(
+                //   fit: BoxFit.scaleDown,
+                //   alignment: Alignment.centerLeft,
+                //   child: Text(
+                //     label,
+                //     style: TextStyle(
+                //       fontSize: 11,
+                //       color: _a(Colors.white, 0.5),
+                //     ),
+                //   ),
+                // ),
                 const SizedBox(height: 2),
                 FittedBox(
                   fit: BoxFit.scaleDown,
